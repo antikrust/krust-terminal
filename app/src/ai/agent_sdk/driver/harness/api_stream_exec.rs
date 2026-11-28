@@ -39,8 +39,10 @@ use crate::ai::conversation_transcripts::{
     lookup as lookup_conversation, lookup_pointer, record_note, search_conversation_tool_spec,
     SEARCH_CONVERSATION,
 };
+use super::anthropic_wire;
 use crate::ai::api_providers::{
-    model_context_window, model_price, ApiRoute, CliRoute, FailoverTarget,
+    anthropic_max_output, model_context_window, model_price, ApiRoute, CliRoute, FailoverTarget,
+    ANTHROPIC_VERSION,
 };
 use crate::ai::failover_health::{self, Health};
 
@@ -106,12 +108,35 @@ const LOCAL_IDLE_SECS: u32 = 900;
 /// curl arguments for one streamed chat-completions request to the
 /// OpenAI-compatible API at `base_url`.
 fn api_curl_args(base_url: &str) -> Vec<String> {
+    curl_args(base_url, &[AUTHORIZATION_HEADER.to_owned()], "chat/completions")
+}
+
+/// The header carrying the key to Anthropic's own API, expanded like
+/// [`AUTHORIZATION_HEADER`].
+const ANTHROPIC_KEY_HEADER: &str = "x-api-key: {{KRUST_API_KEY}}";
+
+/// curl arguments for one streamed request to Anthropic's own Messages API at
+/// `base_url`.
+fn anthropic_curl_args(base_url: &str) -> Vec<String> {
+    curl_args(
+        base_url,
+        &[
+            ANTHROPIC_KEY_HEADER.to_owned(),
+            format!("anthropic-version: {ANTHROPIC_VERSION}"),
+        ],
+        "messages",
+    )
+}
+
+/// curl arguments for one streamed POST to `{base_url}/{endpoint}`, sending
+/// `headers` (each may carry the `{{KRUST_API_KEY}}` placeholder).
+fn curl_args(base_url: &str, headers: &[String], endpoint: &str) -> Vec<String> {
     let idle_secs = if base_url.contains("localhost") || base_url.contains("127.0.0.1") {
         LOCAL_IDLE_SECS
     } else {
         CLOUD_IDLE_SECS
     };
-    vec![
+    let mut args = vec![
         "--silent".to_string(),
         "--show-error".to_string(),
         "--no-buffer".to_string(),
@@ -126,8 +151,6 @@ fn api_curl_args(base_url: &str) -> Vec<String> {
         idle_secs.to_string(),
         "--variable".to_string(),
         format!("%{API_KEY_ENV}"),
-        "--expand-header".to_string(),
-        AUTHORIZATION_HEADER.to_string(),
         "--header".to_string(),
         "Content-Type: application/json".to_string(),
         "--data-binary".to_string(),
@@ -138,13 +161,23 @@ fn api_curl_args(base_url: &str) -> Vec<String> {
              %header{{retry-after}}|%header{{x-ratelimit-reset-requests}}|\
              %header{{x-ratelimit-reset}}\n"
         ),
-        format!("{base_url}/chat/completions"),
-    ]
+    ];
+    // After `--variable`, which reads the key the headers expand.
+    for header in headers {
+        args.push("--expand-header".to_string());
+        args.push(header.clone());
+    }
+    args.push(format!("{base_url}/{endpoint}"));
+    args
 }
 
 fn new_api_command(route: &ApiRoute, working_dir: &Path, path: &str) -> Command {
     let mut command = Command::new("/usr/bin/curl");
-    command.args(api_curl_args(&route.base_url));
+    command.args(if route.is_anthropic() {
+        anthropic_curl_args(&route.base_url)
+    } else {
+        api_curl_args(&route.base_url)
+    });
     command.env(API_KEY_ENV, &route.api_key);
     command.current_dir(working_dir);
     command.env("PATH", path);
@@ -331,25 +364,36 @@ pub async fn run_api_stream(
             compact_old_tool_results(&mut messages, tool_output_budget_chars(model.context_window));
             &messages
         };
-        let mut request = json!({
-            "model": route.model,
-            "messages": openai_wire_messages(sent),
-            "tools": tool_defs,
-            "stream": true,
-        });
-        if route.is_local() {
-            request["options"] = json!({ "num_ctx": LOCAL_NUM_CTX });
-        }
-        // The effort picked in the model menu, for a model that takes one.
-        if let Some(effort) = route.effort() {
-            request["reasoning_effort"] = json!(effort);
-        }
+        let request = if route.is_anthropic() {
+            anthropic_wire::request_body(
+                &route.model,
+                anthropic_max_output(route.provider, &route.model),
+                route.effort(),
+                &openai_wire_messages(sent),
+                &tool_defs,
+            )
+        } else {
+            let mut request = json!({
+                "model": route.model,
+                "messages": openai_wire_messages(sent),
+                "tools": tool_defs,
+                "stream": true,
+            });
+            if route.is_local() {
+                request["options"] = json!({ "num_ctx": LOCAL_NUM_CTX });
+            }
+            // The effort picked in the model menu, for a model that takes one.
+            if let Some(effort) = route.effort() {
+                request["reasoning_effort"] = json!(effort);
+            }
+            request
+        };
         let request = request.to_string();
 
         // Today's count, for the Agents page (a free tier's daily allowance goes fast).
         failover_health::note_request(&route.model_id);
         let command = new_api_command(&route, working_dir, path);
-        let accumulator = Arc::new(Mutex::new(ApiChatAccumulator::default()));
+        let accumulator = Arc::new(Mutex::new(ApiChatAccumulator::for_route(&route)));
         let parser_accumulator = Arc::clone(&accumulator);
         log::info!(
             "api_stream: request to {} ({}): {} messages, {} bytes",
@@ -946,18 +990,29 @@ async fn ask_once(
     working_dir: &Path,
     path: &str,
 ) -> Result<String, String> {
-    let mut request = json!({
-        "model": route.model,
-        "messages": messages,
-        "stream": true,
-    });
-    if route.is_local() {
-        request["options"] = json!({ "num_ctx": LOCAL_NUM_CTX });
-    }
+    let request = if route.is_anthropic() {
+        anthropic_wire::request_body(
+            &route.model,
+            anthropic_max_output(route.provider, &route.model),
+            route.effort(),
+            &messages,
+            &[],
+        )
+    } else {
+        let mut request = json!({
+            "model": route.model,
+            "messages": messages,
+            "stream": true,
+        });
+        if route.is_local() {
+            request["options"] = json!({ "num_ctx": LOCAL_NUM_CTX });
+        }
+        request
+    };
     let request = request.to_string();
 
     let command = new_api_command(route, working_dir, path);
-    let accumulator = Arc::new(Mutex::new(ApiChatAccumulator::default()));
+    let accumulator = Arc::new(Mutex::new(ApiChatAccumulator::for_route(route)));
     let parser_accumulator = Arc::clone(&accumulator);
     let mut sink = |_event: TurnEvent| {};
     let status = run_jsonl_stream_cancellable(
@@ -1987,6 +2042,12 @@ struct ApiChatAccumulator {
     /// Seconds until a rate limit lifts, when the reply's headers said (see
     /// [`RATE_LIMIT_RESET_MARKER`]).
     rate_limit_reset_secs: Option<u64>,
+    /// The reply is Anthropic's Messages API stream, not chat-completions
+    /// chunks.
+    anthropic: bool,
+    /// Anthropic: which tool call each `tool_use` content block (by index)
+    /// fills.
+    anthropic_tool_blocks: HashMap<usize, usize>,
 }
 
 #[derive(Deserialize)]
@@ -2037,6 +2098,85 @@ struct ChunkUsage {
 }
 
 impl ApiChatAccumulator {
+    /// An accumulator for a reply from `route`'s API.
+    fn for_route(route: &ApiRoute) -> Self {
+        Self {
+            anthropic: route.is_anthropic(),
+            ..Self::default()
+        }
+    }
+
+    /// One Messages API event: text and tool-call input arrive as deltas on
+    /// numbered content blocks; usage at the start and end; `message_stop`
+    /// ends a complete reply.
+    fn push_anthropic_event(&mut self, data: &str) -> Vec<TurnEvent> {
+        let event: Value = match serde_json::from_str(data) {
+            Ok(event) => event,
+            Err(error) => {
+                log::warn!("api_stream: unreadable event: {error}");
+                return Vec::new();
+            }
+        };
+        let index = event["index"].as_u64().unwrap_or_default() as usize;
+        match event["type"].as_str().unwrap_or_default() {
+            "message_start" => {
+                let usage = &event["message"]["usage"];
+                let tokens = |key: &str| usage[key].as_u64().unwrap_or_default();
+                // Cached input is still in the window the meter measures.
+                self.prompt_tokens = tokens("input_tokens")
+                    + tokens("cache_read_input_tokens")
+                    + tokens("cache_creation_input_tokens");
+                self.completion_tokens = tokens("output_tokens");
+            }
+            "content_block_start" => {
+                let block = &event["content_block"];
+                if block["type"].as_str() == Some("tool_use") {
+                    self.tool_calls.push(PartialToolCall {
+                        id: block["id"].as_str().unwrap_or_default().to_owned(),
+                        name: block["name"].as_str().unwrap_or_default().to_owned(),
+                        arguments: String::new(),
+                        extra_content: None,
+                    });
+                    self.anthropic_tool_blocks
+                        .insert(index, self.tool_calls.len() - 1);
+                }
+            }
+            "content_block_delta" => {
+                let delta = &event["delta"];
+                match delta["type"].as_str().unwrap_or_default() {
+                    "text_delta" => {
+                        if let Some(text) = delta["text"].as_str() {
+                            self.content.push_str(text);
+                        }
+                    }
+                    "input_json_delta" => {
+                        if let (Some(slot), Some(piece)) = (
+                            self.anthropic_tool_blocks.get(&index),
+                            delta["partial_json"].as_str(),
+                        ) {
+                            if let Some(call) = self.tool_calls.get_mut(*slot) {
+                                call.arguments.push_str(piece);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "message_delta" => {
+                if let Some(reason) = event["delta"]["stop_reason"].as_str() {
+                    self.finish_reason = Some(reason.to_owned());
+                }
+                if let Some(output) = event["usage"]["output_tokens"].as_u64() {
+                    self.completion_tokens = output;
+                }
+            }
+            "message_stop" => self.done = true,
+            "error" => self.error = Some(error_text(&event["error"])),
+            _ => {}
+        }
+        Vec::new()
+    }
+
     fn push_line(&mut self, line: &str) -> Vec<TurnEvent> {
         let line = line.trim();
         if line.is_empty() || line.starts_with(':') || line.starts_with("event:") {
@@ -2057,6 +2197,9 @@ impl ApiChatAccumulator {
         };
         self.saw_events = true;
         let data = data.trim();
+        if self.anthropic {
+            return self.push_anthropic_event(data);
+        }
         if data == "[DONE]" {
             self.done = true;
             return Vec::new();
@@ -2149,6 +2292,13 @@ impl ApiChatAccumulator {
             }
             Some("network_error") => {
                 return Err("the provider hit a network error mid-answer".to_string());
+            }
+            // Anthropic's safety classifiers declined the request.
+            Some("refusal") => {
+                return Err("the model declined to answer this request".to_string());
+            }
+            Some("max_tokens") if self.content.trim().is_empty() && self.tool_calls.is_empty() => {
+                return Err("the model reached its output limit before answering".to_string());
             }
             Some("length" | "model_context_window_exceeded")
                 if self.content.trim().is_empty() && self.tool_calls.is_empty() =>

@@ -114,8 +114,9 @@ pub const PROVIDERS: &[ApiProvider] = &[
     ApiProvider {
         id: "anthropic",
         display_name: "Anthropic",
-        // Anthropic's OpenAI-compatible endpoint. It returns no thinking, and
-        // Anthropic describes it as for testing and comparison.
+        // Called through Anthropic's own Messages API (`/messages`, see
+        // `anthropic_wire`), which takes the effort level; its models list is
+        // `/models` under the same base.
         base_url: "https://api.anthropic.com/v1",
         key_url: "https://platform.claude.com/settings/keys",
         pricing_note: "Paid per token: Claude Haiku 5.5 from $0.10 per million input tokens, \
@@ -480,12 +481,17 @@ pub fn model_context_window(provider: &ApiProvider, model: &str) -> Option<u64> 
 /// the CLIs' `--effort` name them.
 pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
-/// What a provider's own model list says about a model beyond its name — its
-/// context window, from Anthropic's `/v1/models` (`max_input_tokens`). `None`
-/// when the list didn't say.
+/// What a provider's own model list says about a model beyond its name: its
+/// context window, output cap and effort levels, from Anthropic's `/v1/models`
+/// (`max_input_tokens`, `max_tokens`, `capabilities.effort`). `None` when the
+/// list didn't say.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LiveModelInfo {
     pub context_window: Option<u64>,
+    /// The most it writes in one reply.
+    pub max_output: Option<u64>,
+    /// The `output_config.effort` levels it takes, weakest first.
+    pub effort_levels: Option<Vec<&'static str>>,
 }
 
 fn live_model_infos() -> &'static Mutex<HashMap<String, LiveModelInfo>> {
@@ -503,12 +509,56 @@ pub fn live_model_info(provider: &ApiProvider, model: &str) -> Option<LiveModelI
 }
 
 /// The reasoning efforts `model` takes, weakest first; empty for a model that
-/// takes none. OpenAI's reasoning models take `reasoning_effort`. Anthropic's
-/// are reached through its OpenAI-compatible endpoint, which takes no effort,
-/// so none are offered there.
+/// takes none. OpenAI's reasoning models take `reasoning_effort`; Anthropic's
+/// take `output_config.effort`, at the levels its model list gives (or, before
+/// that list is read, the levels its version has).
 pub fn reasoning_levels(provider: &ApiProvider, model: &str) -> Vec<&'static str> {
     match provider.id {
         "openai" if is_openai_reasoning_model(model) => vec!["low", "medium", "high"],
+        "anthropic" => live_model_info(provider, model)
+            .and_then(|info| info.effort_levels)
+            .unwrap_or_else(|| claude_effort_levels_by_version(model)),
+        _ => Vec::new(),
+    }
+}
+
+/// The most an Anthropic model may write in one streamed reply: its own cap
+/// when its model list gave one, at most 64K tokens.
+pub fn anthropic_max_output(provider: &ApiProvider, model: &str) -> u64 {
+    const STREAMED_CAP: u64 = 64_000;
+    live_model_info(provider, model)
+        .and_then(|info| info.max_output)
+        .unwrap_or_else(|| match claude_version(model) {
+            Some(version) if version >= (4, 6) => STREAMED_CAP,
+            _ => 32_000,
+        })
+        .min(STREAMED_CAP)
+}
+
+/// A Claude model id's `(major, minor)` version: `claude-opus-4-6` -> (4, 6),
+/// `claude-fable-5` -> (5, 0), `claude-sonnet-4-5-20250929` -> (4, 5). `None`
+/// for an id that doesn't name a family first (`claude-3-5-sonnet-...`).
+fn claude_version(model: &str) -> Option<(u32, u32)> {
+    const FAMILIES: [&str; 5] = ["opus", "sonnet", "haiku", "fable", "mythos"];
+    let parts: Vec<&str> = model.split('-').collect();
+    let family = parts.iter().position(|part| FAMILIES.contains(part))?;
+    let number = |index: usize| {
+        parts
+            .get(index)
+            .filter(|part| (1..=2).contains(&part.len()))
+            .and_then(|part| part.parse::<u32>().ok())
+    };
+    let major = number(family + 1)?;
+    Some((major, number(family + 2).unwrap_or(0)))
+}
+
+/// Effort levels by Claude version, for before the model list is read: all
+/// five from 4.7, no `xhigh` on 4.6, three on Opus 4.5, none earlier.
+fn claude_effort_levels_by_version(model: &str) -> Vec<&'static str> {
+    match claude_version(model) {
+        Some(version) if version >= (4, 7) => EFFORT_LEVELS.to_vec(),
+        Some((4, 6)) => vec!["low", "medium", "high", "max"],
+        Some((4, 5)) if model.contains("opus") => vec!["low", "medium", "high"],
         _ => Vec::new(),
     }
 }
@@ -780,6 +830,12 @@ pub struct ApiRoute {
 impl ApiRoute {
     pub fn is_local(&self) -> bool {
         std::ptr::eq(self.provider, &LOCAL_OLLAMA)
+    }
+
+    /// Anthropic is called through its own Messages API, which takes the
+    /// effort level; its OpenAI-compatible endpoint takes none.
+    pub fn is_anthropic(&self) -> bool {
+        self.provider.id == "anthropic"
     }
 
     /// The effort to send with this route's requests: the picked level when
@@ -1484,9 +1540,14 @@ struct LiveModelEntry {
     // Unix seconds, in OpenAI-style lists — newest models first in the menu.
     #[serde(default)]
     created: Option<u64>,
-    // Anthropic's list: the context window.
+    // Anthropic's list: the context window, the output cap, and what the model
+    // supports (its effort levels).
     #[serde(default)]
     max_input_tokens: Option<u64>,
+    #[serde(default)]
+    max_tokens: Option<u64>,
+    #[serde(default)]
+    capabilities: Option<serde_json::Value>,
     #[serde(default)]
     architecture: Option<LiveArchitecture>,
 }
@@ -1657,23 +1718,39 @@ fn parse_live_all_models(body: &str, provider: &ApiProvider) -> Vec<LiveModel> {
         .collect()
 }
 
-/// Keeps each model's context window from a provider's own list (see
-/// [`LiveModelInfo`]). A list that doesn't give one (OpenAI's) records nothing.
+/// Keeps each model's window, output cap and effort levels from a provider's
+/// own list (see [`LiveModelInfo`]). A list that gives none of it (OpenAI's)
+/// records nothing.
 fn record_live_model_info(body: &str, provider: &ApiProvider) {
     let Ok(list) = serde_json::from_str::<LiveModelList>(body) else {
         return;
     };
+    let supported =
+        |value: Option<&serde_json::Value>| value?.get("supported")?.as_bool();
     let found: Vec<(String, LiveModelInfo)> = list
         .data
         .into_iter()
         .filter_map(|entry| {
-            let context_window = entry.max_input_tokens?;
-            Some((
-                format!("{}/{}", provider.id, entry.id),
-                LiveModelInfo {
-                    context_window: Some(context_window),
-                },
-            ))
+            let effort = entry
+                .capabilities
+                .as_ref()
+                .and_then(|capabilities| capabilities.get("effort"));
+            let effort_levels = supported(effort).map(|on| {
+                EFFORT_LEVELS
+                    .into_iter()
+                    .filter(|level| {
+                        on && supported(effort.and_then(|effort| effort.get(*level)))
+                            .unwrap_or(false)
+                    })
+                    .collect()
+            });
+            let info = LiveModelInfo {
+                context_window: entry.max_input_tokens,
+                max_output: entry.max_tokens,
+                effort_levels,
+            };
+            (info != LiveModelInfo::default())
+                .then(|| (format!("{}/{}", provider.id, entry.id), info))
         })
         .collect();
     if let Ok(mut infos) = live_model_infos().lock() {

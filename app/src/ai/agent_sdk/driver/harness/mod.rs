@@ -37,6 +37,7 @@ use crate::terminal::model::block::{BlockId, SerializedBlock};
 use crate::terminal::CLIAgent;
 use crate::util::path::resolve_executable;
 
+pub(crate) mod anthropic_wire;
 pub(crate) mod api_stream_exec;
 pub(crate) mod claude_code;
 pub(crate) mod claude_stream;
