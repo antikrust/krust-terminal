@@ -11,7 +11,7 @@ use krustui::elements::{
     DropShadow, Empty, Expanded, Flex, Hoverable, MainAxisAlignment, MainAxisSize,
     MouseStateHandle, OffsetPositioning, ParentAnchor, ParentElement as _, ParentOffsetBounds,
     Percentage, PositionedElementAnchor, PositionedElementOffsetBounds, Radius, Rect, SavePosition,
-    Stack, Text, DEFAULT_UI_LINE_HEIGHT_RATIO,
+    Shrinkable, Stack, Text, DEFAULT_UI_LINE_HEIGHT_RATIO,
 };
 use krustui::platform::Cursor;
 use krustui::text_layout::ClipConfig;
@@ -27,6 +27,8 @@ use krustui::{
 const MODEL_MENU_MAX_HEIGHT: f32 = 420.;
 
 const SIDECAR_HORIZONTAL_GAP: f32 = 8.;
+/// How far a provider row's content sits in from the model menu's edge.
+const HARNESS_PANEL_EDGE_INSET: f32 = 12.;
 const SIDECAR_POSITION_ID: &str = "model_sidecar_panel";
 
 use settings::Setting as _;
@@ -237,6 +239,19 @@ pub struct ProfileModelSelector {
     manage_api_key_button: ViewHandle<ActionButton>,
     terminal_model: Arc<FairMutex<TerminalModel>>,
     all_model_choices: Vec<LLMInfo>,
+    /// The local-harness menu's providers, one row each in the main menu;
+    /// each one's models and reasoning levels open in a panel beside it.
+    harness_group_menus: Vec<HarnessGroupMenu>,
+    /// The provider whose panel is open beside the main menu.
+    hovered_harness_group: Option<usize>,
+}
+
+/// One provider in the local-harness menu (Claude Code, Codex, an Ollama
+/// machine, an API provider…): what its panel lists.
+struct HarnessGroupMenu {
+    items: Vec<MenuItem<ProfileModelSelectorAction>>,
+    /// The panel's current pick (the checked model), else its first row.
+    selected_index: usize,
 }
 
 pub enum ProfileModelSelectorEvent {
@@ -256,6 +271,8 @@ pub enum ProfileModelSelectorAction {
         model_id: String,
         reasoning_level: Option<String>,
     },
+    /// Opens a provider's panel of models beside the local-harness menu.
+    OpenHarnessGroup(usize),
     ManageProfiles,
     ToggleProfileMenu,
     ToggleModelMenu,
@@ -435,7 +452,11 @@ impl ProfileModelSelector {
 
         ctx.subscribe_to_view(&model_dropdown, |me, _, event, ctx| {
             match event {
-                MenuEvent::Close { .. } => {
+                MenuEvent::Close { via_select_item } => {
+                    // Choosing a provider's row opens its panel; the menu stays.
+                    if *via_select_item && me.selected_row_opens_harness_group(ctx) {
+                        return;
+                    }
                     me.set_model_menu_visibility(false, ctx);
                     // Reset hovered llm info to the selected model
                     let selected_index =
@@ -462,6 +483,14 @@ impl ProfileModelSelector {
         });
 
         ctx.subscribe_to_view(&sidecar_dropdown, |me, _, event, ctx| match event {
+            // Leaving a provider's panel (Escape) goes back to the provider list.
+            MenuEvent::Close {
+                via_select_item: false,
+            } if me.hovered_harness_group.is_some() => {
+                me.hovered_harness_group = None;
+                ctx.focus(&me.model_dropdown);
+                ctx.notify();
+            }
             MenuEvent::Close { .. } => {}
             MenuEvent::ItemSelected => {
                 let selected_index = me
@@ -638,6 +667,8 @@ impl ProfileModelSelector {
             manage_api_key_button,
             terminal_model,
             all_model_choices: Vec::new(),
+            harness_group_menus: Vec::new(),
+            hovered_harness_group: None,
         };
         // Route ambient wiring through the setter so construction and the lazy shared-session
         // viewer path share one implementation.
@@ -699,6 +730,9 @@ impl ProfileModelSelector {
         }
         self.is_model_menu_open = is_open;
         self.is_profile_menu_open = false;
+        if !is_open {
+            self.hovered_harness_group = None;
+        }
         if is_open {
             LLMPreferences::handle(ctx).update(ctx, |preferences, _| {
                 preferences.hide_llm_popup(self.terminal_view_id)
@@ -975,6 +1009,112 @@ impl ProfileModelSelector {
 
     /// "· High" style suffix for the picker chip when a reasoning level is
     /// selected alongside the model.
+    /// Where a provider's row in the local-harness menu is, for placing its
+    /// panel beside it.
+    fn harness_group_position_id(group_index: usize) -> String {
+        format!("{PROFILE_SELECTOR_POSITION_ID}_harness_group_{group_index}")
+    }
+
+    /// A provider's row in the local-harness menu: its name, what is picked
+    /// in it (dimmed), and a chevron for the panel that opens beside it.
+    fn harness_group_row(
+        label: String,
+        summary: String,
+        position_id: String,
+    ) -> MenuItemFields<ProfileModelSelectorAction> {
+        MenuItemFields::new_with_custom_label(
+            Arc::new(move |_, _, appearance, _| {
+                let theme = appearance.theme();
+                let font_size = appearance.ui_font_size();
+                let mut row = Flex::row().with_cross_axis_alignment(CrossAxisAlignment::Center);
+                row.add_child(
+                    Shrinkable::new(
+                        1.,
+                        Text::new(label.clone(), appearance.ui_font_family(), font_size)
+                            .with_color(theme.main_text_color(theme.background()).into())
+                            .finish(),
+                    )
+                    .finish(),
+                );
+                row.add_child(Expanded::new(1., Empty::new().finish()).finish());
+                if !summary.is_empty() {
+                    row.add_child(
+                        Shrinkable::new(
+                            1.,
+                            Container::new(
+                                Text::new(summary.clone(), appearance.ui_font_family(), font_size)
+                                    .with_color(theme.disabled_ui_text_color().into())
+                                    .finish(),
+                            )
+                            .with_margin_left(8.)
+                            .finish(),
+                        )
+                        .finish(),
+                    );
+                }
+                row.add_child(
+                    Container::new(
+                        ConstrainedBox::new(
+                            Icon::ChevronRight
+                                .to_krustui_icon(theme.disabled_ui_text_color())
+                                .finish(),
+                        )
+                        .with_height(font_size)
+                        .with_width(font_size)
+                        .finish(),
+                    )
+                    .with_margin_left(6.)
+                    .finish(),
+                );
+                SavePosition::new(row.finish(), &position_id).finish()
+            }),
+            None,
+        )
+    }
+
+    /// Whether the main menu's chosen row is a provider's (which opens a
+    /// panel rather than picking a model).
+    fn selected_row_opens_harness_group(&self, ctx: &AppContext) -> bool {
+        self.model_dropdown.read(ctx, |menu, _| {
+            menu.selected_index()
+                .and_then(|index| menu.items().get(index))
+                .and_then(|item| item.item_on_select_action())
+                .is_some_and(|action| {
+                    matches!(action, ProfileModelSelectorAction::OpenHarnessGroup(_))
+                })
+        })
+    }
+
+    /// Opens provider `group_index`'s panel beside its row (`item_index` in
+    /// the main menu).
+    fn show_harness_group(
+        &mut self,
+        group_index: usize,
+        item_index: usize,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let Some(group) = self.harness_group_menus.get(group_index) else {
+            return;
+        };
+        let (items, selected) = (group.items.clone(), group.selected_index);
+        self.hovered_harness_group = Some(group_index);
+        self.model_spec_sidecar.active_kind = None;
+        self.model_spec_sidecar.dropdown.update(ctx, |menu, ctx| {
+            menu.set_width(MENU_WIDTH);
+            menu.set_items(items, ctx);
+            menu.set_selected_by_index(selected, ctx);
+            ctx.notify();
+        });
+        let window_id = self.model_dropdown.window_id(ctx);
+        let sidecar_rect = ctx.element_position_by_id_at_last_frame(window_id, SIDECAR_POSITION_ID);
+        self.model_dropdown.update(ctx, |menu, ctx| {
+            menu.set_safe_zone_target(sidecar_rect);
+            menu.set_submenu_being_shown_for_item_index(Some(item_index));
+            ctx.notify();
+        });
+        ctx.notify();
+    }
+
     fn reasoning_suffix(reasoning_level: Option<&str>) -> String {
         reasoning_level
             .map(|level| format!(" · {}", reasoning_level_label(Some(level))))
@@ -1240,14 +1380,13 @@ impl ProfileModelSelector {
 
         let mut items: Vec<MenuItem<ProfileModelSelectorAction>> = Vec::new();
         let mut selected_index = 0;
+        let mut group_menus: Vec<HarnessGroupMenu> = Vec::new();
         for (harness, display_name, models, group_kind) in harness_groups {
-            if group_harnesses {
-                items.push(
-                    MenuItemFields::new(display_name)
-                        .with_disabled(true)
-                        .into_item(),
-                );
-            }
+            // This provider's rows: in its own panel when the menu is grouped,
+            // else straight in the menu.
+            let mut group_items: Vec<MenuItem<ProfileModelSelectorAction>> = Vec::new();
+            // The checked model row, and what it says on the provider's row.
+            let mut group_selected: Option<(usize, String)> = None;
 
             // The harness's active (model, reasoning) pair: live selection
             // for the harness the picker points at, persisted selection
@@ -1275,14 +1414,18 @@ impl ProfileModelSelector {
                         reasoning_level: current_reasoning.clone(),
                     });
                 if default_selected {
-                    selected_index = items.len();
+                    group_selected =
+                        Some((group_items.len(), HARNESS_DEFAULT_MODEL_LABEL.to_owned()));
                     default_fields = default_fields.with_icon(Icon::Check);
                 } else {
                     default_fields = default_fields.with_indent();
                 }
-                items.push(MenuItem::Item(default_fields));
+                group_items.push(MenuItem::Item(default_fields));
             }
 
+            let group_has_current = current_model_id
+                .as_deref()
+                .is_some_and(|current| models.iter().any(|model| model.id == current));
             for model in models {
                 let model_levels = reasoning_levels_for(harness, Some(model.id.as_str()), ctx);
                 let is_selected =
@@ -1299,12 +1442,12 @@ impl ProfileModelSelector {
                             .filter(|level| model_levels.contains(level)),
                     });
                 if is_selected {
-                    selected_index = items.len();
+                    group_selected = Some((group_items.len(), model.display_name.clone()));
                     fields = fields.with_icon(Icon::Check);
                 } else {
                     fields = fields.with_indent();
                 }
-                items.push(MenuItem::Item(fields));
+                group_items.push(MenuItem::Item(fields));
             }
 
             // Reasoning rows compose with whichever model is active for the
@@ -1313,14 +1456,14 @@ impl ProfileModelSelector {
             // per model, an API model's from its provider.
             let levels = match (group_kind, current_model_id.as_deref()) {
                 (ModelGroupKind::Harness, model_id) => reasoning_levels_for(harness, model_id, ctx),
-                (ModelGroupKind::Api, Some(model_id)) => {
+                (ModelGroupKind::Api, Some(model_id)) if group_has_current => {
                     reasoning_levels_for(harness, Some(model_id), ctx)
                 }
-                // No API model picked yet, or Ollama: nothing to set.
-                (ModelGroupKind::Api, None) | (ModelGroupKind::Ollama, _) => Vec::new(),
+                // No model of this provider picked, or Ollama: nothing to set.
+                (ModelGroupKind::Api, _) | (ModelGroupKind::Ollama, _) => Vec::new(),
             };
             if !levels.is_empty() {
-                items.push(
+                group_items.push(
                     MenuItemFields::new("Reasoning")
                         .with_disabled(true)
                         .into_item(),
@@ -1339,10 +1482,42 @@ impl ProfileModelSelector {
                     } else {
                         fields = fields.with_indent();
                     }
-                    items.push(MenuItem::Item(fields));
+                    group_items.push(MenuItem::Item(fields));
                 }
             }
+
+            if group_harnesses {
+                // One row per provider; its models and reasoning open beside it.
+                let group_index = group_menus.len();
+                let summary = group_selected.as_ref().map(|(_, label)| {
+                    format!("{label}{}", Self::reasoning_suffix(selected_reasoning.as_deref()))
+                });
+                let mut row = Self::harness_group_row(
+                    display_name,
+                    summary.unwrap_or_default(),
+                    Self::harness_group_position_id(group_index),
+                )
+                .with_on_select_action(ProfileModelSelectorAction::OpenHarnessGroup(group_index));
+                if group_selected.is_some() {
+                    selected_index = items.len();
+                    row = row.with_icon(Icon::Check);
+                } else {
+                    row = row.with_indent();
+                }
+                items.push(MenuItem::Item(row));
+                group_menus.push(HarnessGroupMenu {
+                    selected_index: group_selected.map(|(index, _)| index).unwrap_or(0),
+                    items: group_items,
+                });
+            } else {
+                if let Some((index, _)) = &group_selected {
+                    selected_index = items.len() + index;
+                }
+                items.extend(group_items);
+            }
         }
+        self.harness_group_menus = group_menus;
+        self.hovered_harness_group = None;
 
         self.model_dropdown.update(ctx, |menu, ctx| {
             menu.set_width(MENU_WIDTH);
@@ -1746,6 +1921,18 @@ impl ProfileModelSelector {
         let Some(index) = index else {
             return;
         };
+        let group = self.model_dropdown.read(ctx, |menu, _| {
+            match menu.items().get(index).and_then(|item| item.item_on_select_action()) {
+                Some(ProfileModelSelectorAction::OpenHarnessGroup(group)) => Some(*group),
+                _ => None,
+            }
+        });
+        if let Some(group) = group {
+            self.hovered_llm_info = None;
+            self.show_harness_group(group, index, ctx);
+            return;
+        }
+        self.hovered_harness_group = None;
         let llm_info = self.get_selected_llm_info(MenuType::Main, index, ctx);
         self.hovered_llm_info = llm_info.clone();
 
@@ -2588,6 +2775,20 @@ impl TypedActionView for ProfileModelSelector {
                 self.set_model_menu_visibility(false, ctx);
                 self.refresh_state(ctx);
             }
+            ProfileModelSelectorAction::OpenHarnessGroup(group) => {
+                let item_index = self.model_dropdown.read(ctx, |menu, _| {
+                    menu.items().iter().position(|item| {
+                        matches!(
+                            item.item_on_select_action(),
+                            Some(ProfileModelSelectorAction::OpenHarnessGroup(g)) if g == group
+                        )
+                    })
+                });
+                if let Some(item_index) = item_index {
+                    self.show_harness_group(*group, item_index, ctx);
+                    ctx.focus(&self.model_spec_sidecar.dropdown);
+                }
+            }
             ProfileModelSelectorAction::ManageProfiles => {
                 self.set_profile_menu_visibility(false, ctx);
                 ctx.emit(ProfileModelSelectorEvent::OpenSettings(
@@ -2702,7 +2903,35 @@ impl View for ProfileModelSelector {
             let positioning = self.get_menu_positioning(app, false);
             stack.add_positioned_overlay_child(model_menu, positioning);
 
-            if let Some(info) = self.hovered_llm_info.as_ref() {
+            if let Some(group) = self.hovered_harness_group {
+                let panel = ConstrainedBox::new(
+                    Container::new(ChildView::new(&self.model_spec_sidecar.dropdown).finish())
+                        .finish(),
+                )
+                .with_width(MENU_WIDTH)
+                .finish();
+                // Top-aligned with the provider's row, just past the menu's
+                // edge (the row sits inside the menu's padding), on the side
+                // with room.
+                let position_id = Self::harness_group_position_id(group);
+                let edge_gap = SIDECAR_HORIZONTAL_GAP + HARNESS_PANEL_EDGE_INSET;
+                let (offset_x, element_anchor, child_anchor) =
+                    if self.should_render_model_sidecar_left(&position_id, app) {
+                        (-edge_gap, PositionedElementAnchor::TopLeft, ChildAnchor::TopRight)
+                    } else {
+                        (edge_gap, PositionedElementAnchor::TopRight, ChildAnchor::TopLeft)
+                    };
+                stack.add_positioned_overlay_child(
+                    SavePosition::new(panel, SIDECAR_POSITION_ID).finish(),
+                    OffsetPositioning::offset_from_save_position_element(
+                        position_id,
+                        vec2f(offset_x, 0.),
+                        PositionedElementOffsetBounds::WindowByPosition,
+                        element_anchor,
+                        child_anchor,
+                    ),
+                );
+            } else if let Some(info) = self.hovered_llm_info.as_ref() {
                 // Decide whether to show a sidecar purely from the hovered item
                 let sidecar_kind = if is_auto(info) {
                     Some(ModelSpecSidecarKind::Auto)

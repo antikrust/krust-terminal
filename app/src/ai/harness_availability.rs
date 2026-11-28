@@ -322,7 +322,8 @@ fn parse_codex_catalog(raw: &[u8]) -> Vec<HarnessModelInfo> {
         ));
     }
     models.sort_by_key(|(priority, _)| *priority);
-    models.into_iter().map(|(_, model)| model).take(8).collect()
+    // Every listed model: they sit in Codex's own panel of the model menu.
+    models.into_iter().map(|(_, model)| model).collect()
 }
 
 /// How often, and how far apart, a failed read of the Codex catalog is retried.
