@@ -2396,6 +2396,12 @@ impl<A: Action + Clone> Menu<A> {
         self.menu.with_height(height);
     }
 
+    /// Switches between a fixed menu (which can show nested submenus) and a
+    /// scrolling one, for a menu whose contents change shape.
+    pub fn set_menu_variant(&mut self, menu_variant: MenuVariant) {
+        self.menu.with_menu_variant(menu_variant);
+    }
+
     pub fn set_items(
         &mut self,
         items: impl IntoIterator<Item = MenuItem<A>>,

@@ -3,16 +3,20 @@
 //!
 //! Anthropic is called here rather than through its OpenAI-compatible
 //! endpoint because only the Messages API takes the effort level
-//! (`output_config.effort`) picked in the model menu.
+//! (`output_config.effort`) picked in the model menu, and returns the model's
+//! thinking (as summaries) for the chat to show.
 
 use serde_json::{json, Value};
 
 /// The body of one streamed Messages API request. `messages` are in the
 /// OpenAI wire shape (`openai_wire_messages`), `tools` OpenAI function tools.
+/// With `show_thinking`, the model thinks adaptively and streams a readable
+/// summary of it.
 pub(crate) fn request_body(
     model: &str,
     max_tokens: u64,
     effort: Option<&str>,
+    show_thinking: bool,
     messages: &[Value],
     tools: &[Value],
 ) -> Value {
@@ -32,6 +36,9 @@ pub(crate) fn request_body(
     }
     if let Some(effort) = effort {
         body["output_config"] = json!({ "effort": effort });
+    }
+    if show_thinking {
+        body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
     }
     body
 }

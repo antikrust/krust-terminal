@@ -492,6 +492,8 @@ pub struct LiveModelInfo {
     pub max_output: Option<u64>,
     /// The `output_config.effort` levels it takes, weakest first.
     pub effort_levels: Option<Vec<&'static str>>,
+    /// Takes `thinking: {type: "adaptive"}`.
+    pub adaptive_thinking: Option<bool>,
 }
 
 fn live_model_infos() -> &'static Mutex<HashMap<String, LiveModelInfo>> {
@@ -520,6 +522,14 @@ pub fn reasoning_levels(provider: &ApiProvider, model: &str) -> Vec<&'static str
             .unwrap_or_else(|| claude_effort_levels_by_version(model)),
         _ => Vec::new(),
     }
+}
+
+/// Whether an Anthropic model thinks adaptively (Claude 4.6 and later), so
+/// its thinking can be asked for and shown.
+pub fn anthropic_adaptive_thinking(provider: &ApiProvider, model: &str) -> bool {
+    live_model_info(provider, model)
+        .and_then(|info| info.adaptive_thinking)
+        .unwrap_or_else(|| claude_version(model).is_some_and(|version| version >= (4, 6)))
 }
 
 /// The most an Anthropic model may write in one streamed reply: its own cap
@@ -1744,10 +1754,17 @@ fn record_live_model_info(body: &str, provider: &ApiProvider) {
                     })
                     .collect()
             });
+            let adaptive_thinking = supported(
+                entry
+                    .capabilities
+                    .as_ref()
+                    .and_then(|capabilities| capabilities.pointer("/thinking/types/adaptive")),
+            );
             let info = LiveModelInfo {
                 context_window: entry.max_input_tokens,
                 max_output: entry.max_tokens,
                 effort_levels,
+                adaptive_thinking,
             };
             (info != LiveModelInfo::default())
                 .then(|| (format!("{}/{}", provider.id, entry.id), info))

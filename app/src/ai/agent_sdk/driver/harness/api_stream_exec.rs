@@ -41,8 +41,8 @@ use crate::ai::conversation_transcripts::{
 };
 use super::anthropic_wire;
 use crate::ai::api_providers::{
-    anthropic_max_output, model_context_window, model_price, ApiRoute, CliRoute, FailoverTarget,
-    ANTHROPIC_VERSION,
+    anthropic_adaptive_thinking, anthropic_max_output, model_context_window, model_price,
+    ApiRoute, CliRoute, FailoverTarget, ANTHROPIC_VERSION,
 };
 use crate::ai::failover_health::{self, Health};
 
@@ -369,6 +369,7 @@ pub async fn run_api_stream(
                 &route.model,
                 anthropic_max_output(route.provider, &route.model),
                 route.effort(),
+                anthropic_adaptive_thinking(route.provider, &route.model),
                 &openai_wire_messages(sent),
                 &tool_defs,
             )
@@ -995,6 +996,7 @@ async fn ask_once(
             &route.model,
             anthropic_max_output(route.provider, &route.model),
             route.effort(),
+            false,
             &messages,
             &[],
         )
@@ -2106,9 +2108,11 @@ impl ApiChatAccumulator {
         }
     }
 
-    /// One Messages API event: text and tool-call input arrive as deltas on
-    /// numbered content blocks; usage at the start and end; `message_stop`
-    /// ends a complete reply.
+    /// One Messages API event: text, thinking summaries and tool-call input
+    /// arrive as deltas on numbered content blocks; usage at the start and
+    /// end; `message_stop` ends a complete reply. Thinking is shown as it
+    /// streams and not kept: later requests carry the turns' text and tool
+    /// calls only.
     fn push_anthropic_event(&mut self, data: &str) -> Vec<TurnEvent> {
         let event: Value = match serde_json::from_str(data) {
             Ok(event) => event,
@@ -2118,6 +2122,7 @@ impl ApiChatAccumulator {
             }
         };
         let index = event["index"].as_u64().unwrap_or_default() as usize;
+        let mut events = Vec::new();
         match event["type"].as_str().unwrap_or_default() {
             "message_start" => {
                 let usage = &event["message"]["usage"];
@@ -2149,6 +2154,14 @@ impl ApiChatAccumulator {
                             self.content.push_str(text);
                         }
                     }
+                    "thinking_delta" => {
+                        if let Some(text) = delta["thinking"].as_str().filter(|text| !text.is_empty())
+                        {
+                            events.push(TurnEvent::Thinking {
+                                text: text.to_owned(),
+                            });
+                        }
+                    }
                     "input_json_delta" => {
                         if let (Some(slot), Some(piece)) = (
                             self.anthropic_tool_blocks.get(&index),
@@ -2174,7 +2187,7 @@ impl ApiChatAccumulator {
             "error" => self.error = Some(error_text(&event["error"])),
             _ => {}
         }
-        Vec::new()
+        events
     }
 
     fn push_line(&mut self, line: &str) -> Vec<TurnEvent> {
