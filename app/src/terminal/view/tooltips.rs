@@ -270,7 +270,7 @@ impl TerminalView {
             }
 
             links.push(GridTooltipLink {
-                text: tooltip_info.link.tooltip_text().to_owned(),
+                text: tooltip_info.link.tooltip_text(),
                 action: TerminalAction::OpenRichContentLink(tooltip_info.link.clone()),
                 mouse_state: self.mouse_states.rich_content_link_tooltip.clone(),
                 detail,

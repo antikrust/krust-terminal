@@ -2625,21 +2625,26 @@ impl<A: Action + Clone> SubMenu<A> {
                 let selection = *selection;
                 self.select_with_source(selection, MenuSelectionSource::Pointer, ctx);
             }
-            MenuAction::UnhoverSubmenuParent(depth) => {
-                if *depth != self.depth {
-                    return;
-                }
-                self.handle_action(
-                    &MenuAction::CloseSubmenu(self.depth),
-                    dispatch_item_actions,
-                    ctx,
-                );
-            }
+            // Leaving a row that opened a submenu leaves the submenu open: the
+            // pointer is usually on its way into it, and crossing the strip
+            // where the submenu overlaps the row already counts as leaving.
+            // Closing here made the submenu flicker shut, so it took a second
+            // hover to open. It closes when another row of this menu is
+            // hovered (below, or by that row opening its own submenu), or
+            // when the menu closes.
+            MenuAction::UnhoverSubmenuParent(_) => {}
             MenuAction::HoverSubmenuLeafNode {
                 depth, row_index, ..
             } => {
                 if *depth != self.depth {
                     return;
+                }
+                let open_submenu_elsewhere = self.selected_row_index.is_some_and(|selected| {
+                    selected != *row_index
+                        && matches!(self.items.get(selected), Some(MenuItem::Submenu { .. }))
+                });
+                if open_submenu_elsewhere {
+                    self.reset_selection(ctx);
                 }
                 self.hovered_row_index = Some(*row_index);
                 ctx.emit(Event::ItemHovered);

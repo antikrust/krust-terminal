@@ -678,6 +678,16 @@ fn local_cli_on_path(binary: &str) -> bool {
 /// install locations the GUI's launchd PATH tends to miss (mirrors the spawn
 /// path augmentation in `TerminalView::run_local_claude_query`).
 fn resolve_local_cli(binary: &str) -> Option<std::path::PathBuf> {
+    let path = local_cli_path();
+    crate::util::path::resolve_executable_in_path(binary, std::ffi::OsStr::new(&path))
+        .map(|resolved| resolved.into_owned())
+}
+
+/// The PATH the local agent CLIs are found and run with: the user's shell
+/// PATH plus the usual install folders. Also what they need to run — the
+/// npm-installed `codex` is a `#!/usr/bin/env node` script, so it fails
+/// ("env: node: No such file or directory") under the app's own launchd PATH.
+fn local_cli_path() -> String {
     let mut path = krust_util::path::krust_shell_path()
         .or_else(|| std::env::var("PATH").ok())
         .unwrap_or_default();
@@ -699,8 +709,7 @@ fn resolve_local_cli(binary: &str) -> Option<std::path::PathBuf> {
             };
         }
     }
-    crate::util::path::resolve_executable_in_path(binary, std::ffi::OsStr::new(&path))
-        .map(|resolved| resolved.into_owned())
+    path
 }
 
 #[derive(Debug, Clone)]
@@ -837,10 +846,14 @@ impl HarnessAvailabilityModel {
         let Some(codex) = resolve_local_cli("codex") else {
             return;
         };
+        let path = local_cli_path();
         ctx.spawn(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    Command::new(codex).args(["debug", "models"]).output()
+                    Command::new(codex)
+                        .args(["debug", "models"])
+                        .env("PATH", path)
+                        .output()
                 })
                 .await
             },

@@ -224,15 +224,19 @@ pub enum RichContentLink {
 }
 
 impl RichContentLink {
-    pub fn tooltip_text(&self) -> &'static str {
+    /// What clicking does, naming the file or folder so a link whose text
+    /// hides it ("the technical manual") still says what it opens.
+    pub fn tooltip_text(&self) -> String {
         match &self {
             #[cfg(feature = "local_fs")]
-            RichContentLink::FilePath { absolute_path, .. } if absolute_path.is_dir() => {
-                "Open folder"
+            RichContentLink::FilePath { absolute_path, .. } => {
+                let kind = if absolute_path.is_dir() { "folder" } else { "file" };
+                match absolute_path.file_name() {
+                    Some(name) => format!("Open {kind} {}", name.to_string_lossy()),
+                    None => format!("Open {kind}"),
+                }
             }
-            #[cfg(feature = "local_fs")]
-            RichContentLink::FilePath { .. } => "Open file",
-            RichContentLink::Url(_) => "Open link",
+            RichContentLink::Url(_) => "Open link".to_owned(),
         }
     }
 }

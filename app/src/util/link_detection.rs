@@ -727,11 +727,114 @@ pub(crate) fn detect_all_links(
     for (location, line_hyperlinks) in md_hyperlinks {
         let entry = all_links.entry(location).or_default();
         for (range, url) in line_hyperlinks {
-            entry.insert(range, DetectedLinkType::Url(url));
+            entry.insert(range, markdown_link_target(url, current_working_directory));
         }
     }
 
     all_links
+}
+
+/// What a markdown link (`[text](target)`) points at. A target that names a
+/// local file opens as a file, like a file path detected in plain text,
+/// rather than going to the system's URL opener, which finds no app for a
+/// bare path. Anything else stays a URL.
+fn markdown_link_target(
+    url: String,
+    #[cfg_attr(not(feature = "local_fs"), allow(unused_variables))]
+    current_working_directory: Option<&String>,
+) -> DetectedLinkType {
+    #[cfg(feature = "local_fs")]
+    if let Some(link) = local_file_link(&url, current_working_directory) {
+        return link;
+    }
+    DetectedLinkType::Url(url)
+}
+
+/// A markdown link target as a local file: an absolute path, `~/…` or
+/// `file://…` (opened whether or not it exists, so a missing one is reported
+/// as a missing file), or a relative path that exists under the working
+/// directory. A trailing `#anchor` is dropped, `%20`-style escapes are
+/// decoded, and a `:line` or `:line:column` suffix is kept as the place to
+/// open at. `None` for web links and anything that names no file.
+#[cfg(feature = "local_fs")]
+fn local_file_link(url: &str, current_working_directory: Option<&String>) -> Option<DetectedLinkType> {
+    let url = url.trim();
+    let (raw, is_file_url) = match url.strip_prefix("file://") {
+        Some(rest) => (rest, true),
+        None => (url, false),
+    };
+    // `https:`, `mailto:` and the like: a scheme is letters (and `+`/`-`)
+    // before the first colon. `notes.md:12` or `Makefile:3` is a file and a
+    // line, not a scheme.
+    let has_scheme = !is_file_url
+        && raw.find(':').is_some_and(|end| {
+            let scheme = &raw[..end];
+            scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-'))
+                && !raw[end + 1..].starts_with(|c: char| c.is_ascii_digit())
+        });
+    if raw.is_empty() || raw.starts_with('#') || has_scheme {
+        return None;
+    }
+    let raw = raw.split('#').next().unwrap_or(raw);
+    let decoded = urlencoding::decode(raw)
+        .map(|decoded| decoded.into_owned())
+        .unwrap_or_else(|_| raw.to_owned());
+    let (path_text, line_and_column_num) = split_line_and_column(&decoded);
+    let expanded = shellexpand::tilde(path_text);
+    let path = PathBuf::from(expanded.into_owned());
+    if path.is_absolute() {
+        return Some(DetectedLinkType::FilePath {
+            absolute_path: path,
+            line_and_column_num,
+        });
+    }
+    let absolute_path = PathBuf::from(current_working_directory?).join(path);
+    absolute_path.exists().then_some(DetectedLinkType::FilePath {
+        absolute_path,
+        line_and_column_num,
+    })
+}
+
+/// `src/main.rs:42:7` -> (`src/main.rs`, line 42 column 7); a path without a
+/// numeric suffix comes back whole.
+#[cfg(feature = "local_fs")]
+fn split_line_and_column(text: &str) -> (&str, Option<krust_util::path::LineAndColumnArg>) {
+    use krust_util::path::LineAndColumnArg;
+    let number = |part: &str| {
+        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| part.parse::<usize>().ok())
+            .flatten()
+    };
+    let Some((head, last)) = text.rsplit_once(':') else {
+        return (text, None);
+    };
+    let Some(last) = number(last) else {
+        return (text, None);
+    };
+    if let Some((path, line)) = head.rsplit_once(':') {
+        if let (Some(line_num), false) = (number(line), path.is_empty()) {
+            return (
+                path,
+                Some(LineAndColumnArg {
+                    line_num,
+                    column_num: Some(last),
+                }),
+            );
+        }
+    }
+    if head.is_empty() {
+        return (text, None);
+    }
+    (
+        head,
+        Some(LineAndColumnArg {
+            line_num: last,
+            column_num: None,
+        }),
+    )
 }
 
 /// Given some text and its location
