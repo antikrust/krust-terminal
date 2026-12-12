@@ -1,4 +1,5 @@
 use std::cell::OnceCell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::{fmt, vec};
 
@@ -131,6 +132,9 @@ pub struct Menu<A: Action + Clone = ()> {
     /// If false, selecting a menu item updates selection and emits menu events
     /// without dispatching the item's typed action directly from the menu.
     dispatch_item_actions: bool,
+    /// Saved-position id of this menu's top-level column, so a submenu can
+    /// tell whether it fits to the right of it.
+    root_position_id: String,
 }
 
 #[derive(Clone, Default)]
@@ -2237,7 +2241,12 @@ impl<A: Action + Clone> SubMenu<A> {
 
 impl<A: Action + Clone> Menu<A> {
     pub fn new() -> Self {
+        static NEXT_MENU_ID: AtomicUsize = AtomicUsize::new(0);
         Self {
+            root_position_id: format!(
+                "menu_root_{}",
+                NEXT_MENU_ID.fetch_add(1, Ordering::Relaxed)
+            ),
             prevent_interaction_with_other_elements: false,
             border: None,
             with_drop_shadow: false,
@@ -2407,17 +2416,24 @@ impl<A: Action + Clone> Menu<A> {
         items: impl IntoIterator<Item = MenuItem<A>>,
         ctx: &mut ViewContext<Self>,
     ) {
-        self.menu.items = items.into_iter().collect();
+        let mut items: Vec<_> = items.into_iter().collect();
+        // A submenu's rows dispatch hover and selection tagged with its
+        // depth; left at 0 they pass for this menu's own rows, and hovering
+        // one closes the submenu it sits in.
+        SubMenu::increment_depth(&mut items);
+        self.menu.items = items;
         // No need to ctx.notify, since reset_selection will.
         self.reset_selection(ctx);
     }
 
     #[allow(dead_code)]
     pub fn add_item(&mut self, item: MenuItem<A>) {
-        self.menu.items.push(item);
+        self.add_items([item]);
     }
 
     pub fn add_items(&mut self, items: impl IntoIterator<Item = MenuItem<A>>) {
+        let mut items: Vec<_> = items.into_iter().collect();
+        SubMenu::increment_depth(&mut items);
         self.menu.items.extend(items);
     }
 
@@ -2709,6 +2725,7 @@ impl<A: Action + Clone> SubMenu<A> {
         &self,
         window: Option<WindowId>,
         origin: Option<Vector2F>,
+        root_position_id: &str,
         submenu_width: f32,
         // Including the main menu
         num_submenus: usize,
@@ -2717,17 +2734,25 @@ impl<A: Action + Clone> SubMenu<A> {
         if num_submenus <= 1 {
             return false;
         }
+        let Some(window) = window else {
+            return false;
+        };
         let extra_menus_width =
             ((num_submenus - 1) as f32 * (submenu_width - SUBMENU_OVERLAP)) + SUBMENU_OVERLAP;
-        let total_width = submenu_width + extra_menus_width;
-        let (Some(window), Some(origin)) = (window, origin) else {
+        let full_menu_end_x = match origin {
+            Some(origin) => origin.x() + submenu_width + extra_menus_width,
+            // No origin given: measure from where the top-level column was
+            // drawn last frame, so a menu near the right edge opens its
+            // submenus to the left instead of off screen.
+            None => match app.element_position_by_id_at_last_frame(window, root_position_id) {
+                Some(root) => root.max_x() + extra_menus_width - SUBMENU_OVERLAP,
+                None => return false,
+            },
+        };
+        let Some(platform_window) = app.windows().platform_window(window) else {
             return false;
         };
-        let Some(window) = app.windows().platform_window(window) else {
-            return false;
-        };
-        let full_menu_end_x = origin.x() + total_width;
-        full_menu_end_x >= window.size().x()
+        full_menu_end_x >= platform_window.size().x()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2737,6 +2762,7 @@ impl<A: Action + Clone> SubMenu<A> {
         submenu_width: f32,
         with_drop_shadow: bool,
         origin: Option<Vector2F>,
+        root_position_id: &str,
         window_id: Option<WindowId>,
         prevent_interaction_with_other_elements: bool,
         dispatch_item_actions: bool,
@@ -2772,7 +2798,14 @@ impl<A: Action + Clone> SubMenu<A> {
         let num_submenus = submenus.len();
 
         let should_reverse_layout =
-            self.should_reverse_layout(window_id, origin, submenu_width, num_submenus, app);
+            self.should_reverse_layout(
+                window_id,
+                origin,
+                root_position_id,
+                submenu_width,
+                num_submenus,
+                app,
+            );
 
         let mut row = Flex::row();
         let mut stack = Stack::new();
@@ -2850,7 +2883,7 @@ impl<A: Action + Clone> SubMenu<A> {
                 }
 
                 if depth == 0 {
-                    row.add_child(menu.finish());
+                    row.add_child(SavePosition::new(menu.finish(), root_position_id).finish());
                 } else {
                     let saved_position_id = Self::save_position_id(depth - 1);
 
@@ -2926,6 +2959,7 @@ impl<A: Action + Clone> View for Menu<A> {
             submenu_width,
             self.with_drop_shadow,
             self.origin,
+            &self.root_position_id,
             window_id,
             self.prevent_interaction_with_other_elements,
             self.dispatch_item_actions,
