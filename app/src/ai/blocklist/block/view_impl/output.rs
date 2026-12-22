@@ -3661,9 +3661,8 @@ fn render_collapsible_header(
     let mut header_row = Flex::row()
         .with_cross_axis_alignment(CrossAxisAlignment::Center)
         .with_child(expandable.finish());
-    // Copy-the-trace button: the body text is deliberately unselectable
-    // (see render_collapsible_text_block_section), so without this there is
-    // no way to get a reasoning trace out of the app.
+    // Copy-the-trace button: copies the whole trace in one click; parts of
+    // it can also be selected (see render_collapsible_text_block_section).
     if let Some(copy_text) = copy_text.filter(|text| !text.trim().is_empty()) {
         let hover_color = appearance
             .theme()
@@ -3766,7 +3765,8 @@ fn render_collapsible_text_block_section(
     let appearance = Appearance::as_ref(app);
     let theme = appearance.theme();
     let text_color = blended_colors::text_disabled(theme, theme.surface_2());
-    let selectable = false;
+    // Thinking text can be selected and copied in part, like the reply.
+    let selectable = true;
     let is_streaming = props.model.status(app).is_streaming();
 
     let mut container = Flex::column().with_cross_axis_alignment(CrossAxisAlignment::Stretch);

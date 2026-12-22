@@ -469,7 +469,8 @@ define_settings_group!(TabSettings, settings: [
     },
     show_code_review_button: ShowCodeReviewButton {
         type: bool,
-        default: true,
+        // Off unless turned on: it takes title bar room from the tabs.
+        default: false,
         supported_platforms: SupportedPlatforms::ALL,
         sync_to_cloud: SyncToCloud::Globally(RespectUserSyncSetting::Yes),
         surface: settings::SettingSurfaces::GUI,

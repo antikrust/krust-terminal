@@ -540,10 +540,15 @@ use crate::{
 
 /// The padding that should be applied to the workspace as a whole.
 pub const WORKSPACE_PADDING: f32 = 1.0;
-/// The code review button's label width while diff stats are on: the diff
-/// icon and a count like "+17819 -12", so switching between tabs with and
-/// without changes doesn't resize the tab bar.
-const DIFF_STATS_LABEL_MIN_WIDTH: f32 = 100.;
+/// The width held for the code review button while diff stats are on: room
+/// for the diff icon and a count like "+17819 -12" with the button's padding,
+/// so switching between tabs with and without changes doesn't resize the tab
+/// bar. The button itself is only as wide as what it shows; the rest of the
+/// slot is empty title bar the window can be dragged by.
+const DIFF_STATS_SLOT_MIN_WIDTH: f32 = 113.;
+/// Empty title bar kept before the right-side icons however many tabs are
+/// open, so there is always somewhere to drag the window by.
+const TAB_BAR_DRAG_AREA_WIDTH: f32 = 48.;
 
 /// The minimum font size at which terminal text will be rendered.
 const MIN_FONT_SIZE: f32 = 5.0;
@@ -20384,6 +20389,8 @@ impl Workspace {
             None
         };
 
+        let has_stats = line_changes.is_some();
+
         let mut row = Flex::row().with_cross_axis_alignment(CrossAxisAlignment::Center);
         row.add_child(icon);
 
@@ -20402,26 +20409,14 @@ impl Workspace {
             row.add_child(stat(lc.lines_removed, "-", remove_color(appearance)));
         }
 
-        // With stats on, the button keeps one width whether the active tab has
-        // changes or not: it sits in the tab bar, so a button that grew and
-        // shrank as tabs were switched resized and shifted every tab, and the
-        // next click landed on a different tab (or on the same one twice,
-        // which opens its rename field). Longer counts still widen it.
-        let label = if show_diff_stats {
-            ConstrainedBox::new(row.finish())
-                .with_min_width(DIFF_STATS_LABEL_MIN_WIDTH)
-                .finish()
-        } else {
-            row.finish()
-        };
+        let label = row.finish();
 
         // The diff icon SVG has intrinsic horizontal whitespace in its 14px viewBox: its visible
         // paths start around x=3 and end around x=11. When stats are shown, equal container padding
         // makes the gap between the button edge and the visible icon look wider than the gap after
         // the text. Locally compensate for that artwork padding without changing the shared icon.
-        // The padding follows the setting, not whether this tab has stats, so the width holds.
         let (header_padding_left, header_padding_right) =
-            if show_diff_stats { (5., 8.) } else { (4., 4.) };
+            if has_stats { (5., 8.) } else { (4., 4.) };
         let default_styles = UiComponentStyles {
             font_color: Some(font_color.into()),
             font_size: Some(12.),
@@ -20480,11 +20475,25 @@ impl Workspace {
                 })
         };
 
-        SavePosition::new(
+        let button = SavePosition::new(
             Container::new(Align::new(hoverable.finish()).finish()).finish(),
             "workspace:right_panel_button",
         )
-        .finish()
+        .finish();
+
+        // With stats on, the button sits in a slot of one width whether the
+        // active tab has changes or not: a tab bar item that grew and shrank
+        // as tabs were switched resized and shifted every tab, and the next
+        // click landed on a different tab (or on the same one twice, which
+        // opens its rename field). The button keeps to the slot's right end
+        // and the space before it drags the window. Longer counts still widen it.
+        if show_diff_stats {
+            ConstrainedBox::new(Align::new(button).right().finish())
+                .with_min_width(DIFF_STATS_SLOT_MIN_WIDTH)
+                .finish()
+        } else {
+            button
+        }
     }
 
     /// Renders an invisible rect for detecting hovers over the tab bar.
@@ -20911,6 +20920,13 @@ impl Workspace {
         // Trailing spacer fills only the leftover width. When groups are collapsed
         // the freed flex is distributed accross the remaining flex items in the tab bar.
         tab_bar.add_child(Shrinkable::new(0.5, Empty::new().finish()).finish());
+        // A gap before the right-side icons that the tabs never take: nothing
+        // in it takes a click, so the window can always be dragged by it.
+        tab_bar.add_child(
+            ConstrainedBox::new(Empty::new().finish())
+                .with_width(TAB_BAR_DRAG_AREA_WIDTH)
+                .finish(),
+        );
 
         self.add_configurable_right_side_tab_bar_controls(
             &mut tab_bar,
@@ -21482,10 +21498,11 @@ impl Workspace {
             stack.add_child(container.finish());
             stack.finish()
         })
-        .on_click(move |ctx, _, _| {
+        // The menu is on right click; a left click is left unhandled, so it
+        // drags the window like the rest of the title bar.
+        .on_right_click(move |ctx, _, _| {
             ctx.dispatch_typed_action(WorkspaceAction::ToggleUserMenu);
         })
-        .with_cursor(Cursor::PointingHand)
         .finish();
 
         SavePosition::new(Align::new(button).finish(), USER_AVATAR_BUTTON_POSITION_ID).finish()

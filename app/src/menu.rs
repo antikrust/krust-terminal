@@ -23,6 +23,7 @@ use krustui::fonts::{FamilyId, Properties};
 use krustui::keymap::FixedBinding;
 use krustui::platform::Cursor;
 use krustui::text_layout::ClipConfig;
+use krustui::zoom::Scale as _;
 use krustui::ui_components::components::UiComponent;
 use krustui::{
     Action, AppContext, Entity, SingletonEntity, TypedActionView, View, ViewContext, WindowId,
@@ -2739,20 +2740,29 @@ impl<A: Action + Clone> SubMenu<A> {
         };
         let extra_menus_width =
             ((num_submenus - 1) as f32 * (submenu_width - SUBMENU_OVERLAP)) + SUBMENU_OVERLAP;
-        let full_menu_end_x = match origin {
-            Some(origin) => origin.x() + submenu_width + extra_menus_width,
-            // No origin given: measure from where the top-level column was
-            // drawn last frame, so a menu near the right edge opens its
-            // submenus to the left instead of off screen.
-            None => match app.element_position_by_id_at_last_frame(window, root_position_id) {
-                Some(root) => root.max_x() + extra_menus_width - SUBMENU_OVERLAP,
-                None => return false,
-            },
-        };
         let Some(platform_window) = app.windows().platform_window(window) else {
             return false;
         };
-        full_menu_end_x >= platform_window.size().x()
+        // Layout happens in a window shrunk by the zoom factor (that is how
+        // magnification works), so compare against that width, not the
+        // window's real one: under zoom the submenu otherwise "fits" on the
+        // right, runs off screen and is pushed back over the menu it came from.
+        let window_width = platform_window.size().x().scale_down(app.zoom_factor());
+        match origin {
+            Some(origin) => origin.x() + submenu_width + extra_menus_width >= window_width,
+            // No origin given: measure from where the top-level column was
+            // drawn last frame. Open right when that fits; otherwise open on
+            // whichever side has more room, so the least of the menu is covered.
+            None => match app.element_position_by_id_at_last_frame(window, root_position_id) {
+                Some(root) => {
+                    let needed = extra_menus_width - SUBMENU_OVERLAP;
+                    let room_right = window_width - root.max_x();
+                    let room_left = root.min_x();
+                    needed > room_right && (room_left >= needed || room_left > room_right)
+                }
+                None => false,
+            },
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
